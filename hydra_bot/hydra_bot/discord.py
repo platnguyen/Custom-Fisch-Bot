@@ -65,7 +65,8 @@ def _grab_screenshot() -> Optional[bytes]:
     if _mss is None:
         return None
     with _mss.mss() as sct:
-        frame = np.asarray(sct.grab(sct.monitors[2]))
+        # monitors[0] is the whole virtual screen, [1] the primary monitor
+        frame = np.asarray(sct.grab(sct.monitors[1]))
     frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
     h, w = frame.shape[:2]
     if w > SCREENSHOT_MAX_WIDTH:
