@@ -6,8 +6,6 @@ twice), equip the item, then left-click the fishing spot to apply it.
 """
 from __future__ import annotations
 
-import time
-
 from .. import perception as P
 
 

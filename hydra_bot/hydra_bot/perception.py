@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from typing import Dict, Optional
 
 import numpy as np
@@ -22,6 +23,28 @@ except Exception:  # pragma: no cover
     cv2 = None  # type: ignore
 
 from . import detection as D
+
+# PyTorch's CPU worker threads spin while they wait for the next job, so a reel
+# loop running YOLO back to back kept ~7 cores busy for ~0.5 core of work -
+# enough to drop Roblox (and recorders) to a few FPS. Make them sleep instead;
+# this only works if it's set before torch is first imported.
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+YOLO_THREADS = 2  # set from ``yolo_cpu_threads``; 2 is as fast as 8 for these small frames
+
+
+def limit_torch_threads() -> None:
+    """Cap PyTorch's CPU threads at ``YOLO_THREADS``. Ultralytics resets the
+    count to 8 on import and on each model's first prediction, so this is
+    called again after both."""
+    try:
+        import torch
+        import ultralytics.utils as U
+        import ultralytics.utils.torch_utils as TU
+        U.NUM_THREADS = TU.NUM_THREADS = YOLO_THREADS
+        torch.set_num_threads(YOLO_THREADS)
+    except Exception:
+        pass
 
 
 def _resource_dir(subfolder: str) -> str:
@@ -37,7 +60,6 @@ def _resource_dir(subfolder: str) -> str:
 def detect_fish_colors_in_frame(
     frame,
     *,
-    fish_track_style: str,
     use_line_detection: bool,
     target_line_color: Optional[str],
     left_bar_color: Optional[str],
@@ -68,7 +90,7 @@ def detect_fish_colors_in_frame(
         return result
 
     # --- Line mode: detect vertical edges and infer positions ----------
-    if use_line_detection and fish_track_style != "Color":
+    if use_line_detection:
         expected_lines = 4
         lines = D.find_vertical_lines_in_frame(
             frame, expected_count=expected_lines, min_sep=10
@@ -142,7 +164,11 @@ def detect_fish_colors_in_frame(
 
 
 class YoloFishDetector:
-    """Ultralytics YOLO detector emitting icon/bar x-coordinates."""
+    """Ultralytics YOLO detector emitting icon/bar x-coordinates.
+
+    Rod models may have extra classes (e.g. Noiseform's hazard zones); every
+    detection of the last frame is kept in ``last`` for rod specials.
+    """
 
     def __init__(self, model_filename: str):
         from ultralytics import YOLO  # raises if not installed
@@ -154,28 +180,65 @@ class YoloFishDetector:
                 f"YOLO model not found: {model_path} "
                 "(place .pt files in the 'YOLO rods' folder)"
             )
+        limit_torch_threads()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             self.model = YOLO(model_path, verbose=False)
+            # the first inference sets the model up (~0.5 s, far more on a cold
+            # PC); do it now rather than on the first reel frame
+            self.model.predict(np.zeros((32, 640, 3), np.uint8), verbose=False)
+        limit_torch_threads()
         self.name = model_filename
+        self.classes = {str(n).lower() for n in self.model.names.values()}
+        self.last: list = []  # [(class name, conf, x1, y1, x2, y2)] of the last frame
 
-    def detect(self, frame, confidence: float):
-        """Return (icon_center_x, bar_left_x, bar_right_x, bar_center_x)."""
-        icon_center_x = bar_left_x = bar_right_x = bar_center_x = None
+    def detect_all(self, frame, confidence: float):
+        """Every detection as (class name, conf, x1, y1, x2, y2), best first."""
+        out = []
         results = self.model.predict(frame, conf=confidence, verbose=False)
         if results and len(results[0].boxes) > 0:
             names = results[0].names
-            for box in results[0].boxes:
-                cls_id = int(box.cls[0])
-                class_name = names[cls_id].lower()
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                if class_name == "icon":
-                    icon_center_x = int((x1 + x2) / 2)
-                elif class_name == "bar":
-                    bar_left_x = int(x1)
-                    bar_right_x = int(x2)
-                    bar_center_x = (bar_left_x + bar_right_x) // 2
+            boxes = results[0].boxes
+            confs = boxes.conf.cpu().numpy()
+            xyxy = boxes.xyxy.cpu().numpy()
+            classes = boxes.cls.cpu().numpy().astype(int)
+            for i in np.argsort(-confs):
+                x1, y1, x2, y2 = xyxy[i]
+                out.append((names[classes[i]].lower(), float(confs[i]),
+                            float(x1), float(y1), float(x2), float(y2)))
+        self.last = out
+        return out
+
+    def detect(self, frame, confidence: float):
+        """Return (icon_center_x, bar_left_x, bar_right_x, bar_center_x).
+
+        The most confident box of each class wins.
+        """
+        icon_center_x = bar_left_x = bar_right_x = bar_center_x = None
+        for name, _conf, x1, _y1, x2, _y2 in self.detect_all(frame, confidence):
+            if name == "icon" and icon_center_x is None:
+                icon_center_x = int((x1 + x2) / 2)
+            elif name == "bar" and bar_left_x is None:
+                bar_left_x = int(x1)
+                bar_right_x = int(x2)
+                bar_center_x = (bar_left_x + bar_right_x) // 2
         return icon_center_x, bar_left_x, bar_right_x, bar_center_x
+
+
+_YOLO_CACHE: Dict[str, YoloFishDetector] = {}
+_YOLO_LOCK = threading.Lock()
+
+
+def get_yolo_detector(model_filename: str) -> YoloFishDetector:
+    """Load a rod model once per session (loading takes ~0.5 s, every fish).
+
+    Thread-safe: the start-up warm-up and the bot can ask at the same time.
+    """
+    with _YOLO_LOCK:
+        det = _YOLO_CACHE.get(model_filename)
+        if det is None:
+            det = _YOLO_CACHE[model_filename] = YoloFishDetector(model_filename)
+        return det
 
 
 def _load_totem_templates():

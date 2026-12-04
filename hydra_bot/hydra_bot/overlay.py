@@ -5,7 +5,8 @@ The original app had three overlay switches (``global_gui_settings``):
 * Show Status Overlay       - a small pill: stage, hold/release, error, counts
 * Show Fishing Overlay      - fish box brackets, fish line / bar / steering
                               markers, plus rod-special markers (Pinions note,
-                              Halibut hidden-line hold, Stellarwave sign aim)
+                              Halibut hidden-line hold, Stellarwave sign aim,
+                              Noiseform zones + countdown)
 * Show Perfect Cast Overlay - fill gauge next to the cast bobber: current fill,
                               predicted fill and the release threshold
 
@@ -17,6 +18,15 @@ is excluded from screen capture (``WDA_EXCLUDEFROMCAPTURE``) so the bot's own
 MSS/DXcam grabs never see the drawings. If capture exclusion isn't available
 (Windows < 10 2004), only the status pill is drawn, placed outside every area
 the bot scans.
+
+Because of that exclusion OBS can't record the overlay either. The optional
+**Recording Mirror** (``global_gui_settings["Recording Mirror"]``) draws the
+same indicators a second time on a solid green window of the same size and
+position that sits *behind* every other window: the bot's grabs (and OBS
+Display Capture) only see the top-most pixels, i.e. Roblox, while OBS Window
+Capture ("Windows 10 (1903 and up)" method) still records the hidden window.
+Layer it over the Display Capture in OBS with a Color Key filter on
+``MIRROR_KEY`` and the markers line up with the game.
 """
 from __future__ import annotations
 
@@ -28,6 +38,8 @@ import tkinter as tk
 IS_WINDOWS = sys.platform == "win32"
 
 KEY = "#010203"  # transparent colour key
+MIRROR_KEY = "#00ff00"  # recording mirror background (OBS Color Key: Green / 00FF00)
+MIRROR_TITLE = "Hydra Recording Mirror"
 FONT = "Segoe UI" if IS_WINDOWS else "DejaVu Sans"
 MONO = "Consolas" if IS_WINDOWS else "DejaVu Sans Mono"
 
@@ -44,6 +56,8 @@ AIM = "#6fa8ff"
 WARN = "#ffd36b"
 HOLD = "#7cf0b0"
 RELEASE = "#ffb36b"
+ZONE_COLORS = {"warn": WARN, "grey": "#c9c6d8", "green": "#6be39a"}
+ZONE_ICONS = {"warn": "⚠", "grey": "!", "green": "!"}
 
 STALE = 0.6  # seconds before a published state is considered gone
 
@@ -132,6 +146,22 @@ def _draw_fish(c, fish, data, now, X, Y):
     special = fish.get("special")
     if special:
         _text(c, x1, y1 - 30, f"✧ {special}", LILAC, 9)
+
+    zones = fish.get("zones") or {}
+    if zones:
+        aim_kind = fish.get("zone_aim")
+        left = fish.get("zone_left")
+        for kind, (a, b) in zones.items():
+            color = ZONE_COLORS.get(kind, MUTED)
+            zy = ry - 9
+            c.create_rectangle(x1 + a, zy - 3, x1 + b, zy + 3, outline=color, width=2,
+                               fill=color if kind == aim_kind else "", stipple="gray50",
+                               tags="hud")
+            _text(c, x1 + (a + b) / 2, zy - 11, ZONE_ICONS.get(kind, "?"), color, 8,
+                  anchor="center")
+        if left is not None:
+            msg = f"zones {max(0.0, left):.1f}s" + ("  ·  covering" if aim_kind else "")
+            _text(c, x2 + 14, (y1 + y2) / 2 + 25, msg, WARN if aim_kind else MUTED, 8)
 
     note = fish.get("note_x")
     if note is not None:
@@ -222,6 +252,19 @@ class Overlay:
         self.capture_safe = False
         self._shown = False
         self._configured = False
+
+        # recording mirror: same drawings, capturable, kept under every window
+        self.mirror = tk.Toplevel(root)
+        self.mirror.withdraw()
+        self.mirror.title(MIRROR_TITLE)
+        self.mirror.overrideredirect(True)
+        self.mirror.configure(bg=MIRROR_KEY)
+        self.mirror.geometry(f"{w}x{h}+{x}+{y}")
+        self.mirror_canvas = tk.Canvas(self.mirror, bg=MIRROR_KEY, highlightthickness=0,
+                                       width=w, height=h)
+        self.mirror_canvas.pack(fill="both", expand=True)
+        self._mirror_shown = False
+        self._frame = 0
         self._loop()
 
     @staticmethod
@@ -249,6 +292,41 @@ class Overlay:
         except Exception as e:
             print(f" Overlay setup failed: {e}")
 
+    def _mirror_hwnd(self):
+        return ctypes.windll.user32.GetParent(self.mirror.winfo_id()) or self.mirror.winfo_id()
+
+    def _setup_mirror(self):
+        """Make the mirror listable by OBS, unfocusable, and push it under everything.
+
+        Tk gives override-redirect windows ``WS_EX_TOOLWINDOW``, which OBS leaves
+        out of its Window Capture list, so that bit is swapped for
+        ``WS_EX_NOACTIVATE`` (no taskbar button, never takes focus). No
+        ``WS_EX_LAYERED`` and no capture exclusion - OBS has to see it.
+        """
+        if not IS_WINDOWS:
+            self.mirror.lower()
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._mirror_hwnd()
+            GWL_EXSTYLE = -20
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            style = (style & ~0x80 & ~0x40000) | 0x08000000  # -TOOLWINDOW -APPWINDOW +NOACTIVATE
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+            self._mirror_to_bottom(frame_changed=True)
+        except Exception as e:
+            print(f" Recording mirror setup failed: {e}")
+
+    def _mirror_to_bottom(self, frame_changed=False):
+        if not IS_WINDOWS:
+            self.mirror.lower()
+            return
+        HWND_BOTTOM = 1
+        flags = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
+        if frame_changed:
+            flags |= 0x0020  # FRAMECHANGED
+        ctypes.windll.user32.SetWindowPos(self._mirror_hwnd(), HWND_BOTTOM, 0, 0, 0, 0, flags)
+
     def _wanted(self):
         p = self.prefs()
         any_on = any(p.get(k, True) for k in (
@@ -257,7 +335,9 @@ class Overlay:
 
     def _loop(self):
         try:
-            if self._wanted():
+            wanted = self._wanted()
+            now = time.time()
+            if wanted:
                 if not self._shown:
                     self.win.deiconify()
                     self.win.lift()
@@ -266,18 +346,41 @@ class Overlay:
                         self.win.update_idletasks()
                         self._make_click_through()
                         self._configured = True
-                draw(self.canvas, self.bot, self.prefs(), time.time(),
+                draw(self.canvas, self.bot, self.prefs(), now,
                      self.capture_safe, self.origin)
             elif self._shown:
                 self.canvas.delete("hud")
                 self.win.withdraw()
                 self._shown = False
+
+            # The mirror stays up whenever the switch is on (even with the bot
+            # stopped) so OBS can list it in Window Capture; it only draws while
+            # the bot runs.
+            if self.prefs().get("Recording Mirror", False):
+                if not self._mirror_shown:
+                    self.mirror.deiconify()
+                    self.mirror.update_idletasks()
+                    self._setup_mirror()
+                    self._mirror_shown = True
+                elif self._frame % 15 == 0:  # ~2x a second, in case something raised it
+                    self._mirror_to_bottom()
+                if wanted:
+                    # the mirror is never over the game, so it can always draw everything
+                    draw(self.mirror_canvas, self.bot, self.prefs(), now, True, self.origin)
+                else:
+                    self.mirror_canvas.delete("hud")
+            elif self._mirror_shown:
+                self.mirror_canvas.delete("hud")
+                self.mirror.withdraw()
+                self._mirror_shown = False
+            self._frame += 1
         except tk.TclError:
             return  # window destroyed on exit
         self.root.after(int(1000 / self.FPS), self._loop)
 
     def destroy(self):
-        try:
-            self.win.destroy()
-        except tk.TclError:
-            pass
+        for w in (self.win, self.mirror):
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass

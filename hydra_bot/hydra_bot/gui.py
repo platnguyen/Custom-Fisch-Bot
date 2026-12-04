@@ -1,8 +1,7 @@
 """Desktop GUI for the core rewrite: ``python -m hydra_bot.gui`` (or HydraGUI.exe).
 
 Runs the bot in-process, so no PowerShell / curl / hand-editing of config.json
-is needed. Every change is written straight back to config.json. The HTTP API
-is still started (if the port is free) so existing tooling keeps working.
+is needed. Every change is written straight back to config.json.
 
 Dark UI modelled on the original Hydra front-end. Tabs:
     Main       capture mode, hotkeys + hotbar slots (Rebind), window prefs,
@@ -10,10 +9,10 @@ Dark UI modelled on the original Hydra front-end. Tabs:
                toggles, loadout
     Cast       cast style and its step-by-step sequence (Normal / Perfect)
     Shake      shake style and pixel-shake tuning
-    Fish       track style, rods (add/delete), per-rod colours with a screen
-               eyedropper, per-rod reel tuning (``<key>_<Rod>``)
+    Fish       rods (add/delete), per-rod track style + YOLO model, per-rod
+               colours with a screen eyedropper, per-rod reel tuning
+               (``<key>_<Rod>``), rod specials
     Totem      totem style/trigger/timing and potions
-    Reconnect  auto-reconnect settings (stored; not run by the core rewrite)
     Discord    webhook notifications (start/stop, every N loops, status,
                errors; text or screenshot) + a test button
     Extra      session info, config reload/reset, searchable editor for every
@@ -52,13 +51,12 @@ from tkinter import colorchooser, messagebox, ttk
 
 from . import __version__
 from . import constants as C
-from .api import start_api_server
 from .bot import HydraBot
 from .config import Config
 from .discord import valid_webhook_url
 from .overlay import Overlay
-from .stages.rod_specials import (HalibutHarpoon, PinionsAria, StellarwaveMelody,
-                                  special_for_rod)
+from .stages.rod_specials import (Duskwire, HalibutHarpoon, Noiseform, PinionsAria,
+                                  RecordBreaker, StellarwaveMelody, special_for_rod)
 
 # ---------------------------------------------------------------------------
 # Theme
@@ -98,12 +96,11 @@ LABEL_FONT = (FAMILY_SEMI, 10)
 # ---------------------------------------------------------------------------
 # Field tables
 # ---------------------------------------------------------------------------
-BOX_NAMES = ("fish_box", "shake_box", "totem_box", "exit_box")
+BOX_NAMES = ("fish_box", "shake_box", "totem_box")
 BOX_HELP = {
     "fish_box": "The reel minigame bar",
     "shake_box": "Where shake buttons appear",
     "totem_box": "Sun/moon icon (day/night check)",
-    "exit_box": "Bottom-left 'fish hooked' indicator",
 }
 STAGES = (
     ("Misc", "Loadout / auto-select rod"),
@@ -137,8 +134,10 @@ ROD_COLOR_FIELDS = [
 ]
 # Every key that can carry a "<key>_<Rod>" override (copied / removed with a rod).
 ROD_KEYS = [k for _l, ck, tk_ in ROD_COLOR_FIELDS for k in (ck, tk_)] + [
-    "fish_scan_fps", "fish_lost_timeout", "fish_bar_ratio_from_side",
-    "fish_control_mode", "fish_kp", "fish_kd", "fish_pd_clamp",
+    "fish_scan_fps", "fish_lost_timeout", "fish_control_mode", "fish_kp", "fish_kd", "fish_pd_clamp",
+    "fish_track_style", "fish_yolo_rod", "fish_yolo_confidence", "fish_yolo_kp", "fish_yolo_kd",
+    "fish_smooth_accel", "fish_smooth_balance", "fish_smooth_latency", "fish_smooth_stiffness",
+    "fish_smooth_damping",
 ]
 TOTEM_STYLES = ["Disabled", "Day", "Night", "Aurora", "Rainbow", "Shiny", "Sparkling", "Mutation"]
 # style -> [(label, key)] of the delays that style actually uses
@@ -215,15 +214,14 @@ def _fmt(value) -> str:
 
 
 class GuiLog:
-    """stdout/stderr tee: keeps a ring buffer for /logs and a queue for the GUI.
+    """stdout/stderr tee: feeds the GUI's Log view through a queue.
 
     Windowed (no-console) exes have ``sys.stdout = None``, so the original
     stream is optional.
     """
 
-    def __init__(self, stream, maxlen=500):
+    def __init__(self, stream):
         self._stream = stream
-        self._buf = deque(maxlen=maxlen)
         self.queue: "queue.Queue[str]" = queue.Queue()
 
     def write(self, text):
@@ -234,7 +232,6 @@ class GuiLog:
                 pass
         for line in text.splitlines():
             if line.strip():
-                self._buf.append(line)
                 self.queue.put(line)
 
     def flush(self):
@@ -243,9 +240,6 @@ class GuiLog:
                 self._stream.flush()
             except Exception:
                 pass
-
-    def tail(self, n=200):
-        return list(self._buf)[-n:]
 
 
 # ---------------------------------------------------------------------------
@@ -515,59 +509,111 @@ class ScreenColorPicker(tk.Toplevel):
 # ---------------------------------------------------------------------------
 # Themed widgets
 # ---------------------------------------------------------------------------
+def _mix(a, b, t):
+    """Blend two #rrggbb colours (t=0 -> a, t=1 -> b)."""
+    t = min(max(t, 0.0), 1.0)
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+
 class FlatButton(tk.Label):
+    # (rest, hover, pressed, text)
     KINDS = {
-        "normal": (BTN, BTN_HOVER, TEXT),
-        "accent": (ACCENT, ACCENT_HOVER, "#ffffff"),
-        "danger": (DANGER_BG, DANGER_HOVER, DANGER),
+        "normal": (BTN, BTN_HOVER, "#2c3241", TEXT),
+        "accent": (ACCENT, ACCENT_HOVER, "#4673cf", "#ffffff"),
+        "danger": (DANGER_BG, DANGER_HOVER, "#30222a", DANGER),
     }
 
     def __init__(self, master, text, command, kind="normal", padx=10, pady=3, size=9):
-        bg, _hover, fg = self.KINDS[kind]
+        bg, _hover, _pressed, fg = self.KINDS[kind]
         super().__init__(master, text=text, bg=bg, fg=fg, font=font(size, "bold"),
                          padx=padx, pady=pady, cursor="hand2")
         self._command = command
+        self._inside = False
+        self._down = False
         self.set_kind(kind)
-        self.bind("<Enter>", lambda e: self.config(bg=self._hover))
-        self.bind("<Leave>", lambda e: self.config(bg=self._bg))
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<ButtonPress-1>", self._press)
         self.bind("<ButtonRelease-1>", self._release)
 
     def set_kind(self, kind):
-        self._bg, self._hover, fg = self.KINDS[kind]
-        self.config(bg=self._bg, fg=fg)
+        self._bg, self._hover, self._pressed, fg = self.KINDS[kind]
+        self.config(bg=self._hover if self._inside else self._bg, fg=fg)
+
+    def _enter(self, _e):
+        self._inside = True
+        self.config(bg=self._pressed if self._down else self._hover)
+
+    def _leave(self, _e):
+        self._inside = False
+        self.config(bg=self._bg)
+
+    def _press(self, _e):
+        self._down = True
+        self.config(bg=self._pressed)  # instant feedback; the action runs on release
 
     def _release(self, e):
+        self._down = False
         # only fire if released over the button (lets the user drag off to cancel)
-        if 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
-            self._command()
+        inside = 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height()
+        self.config(bg=self._hover if inside else self._bg)
+        if inside:
+            self._command()  # may destroy this button (page refresh): touch nothing after
 
 
 class Toggle(tk.Canvas):
     W, H = 40, 22
+    OFF, OFF_KNOB = "#3a4154", "#9aa2b4"
 
     def __init__(self, master, value, command):
         super().__init__(master, width=self.W, height=self.H, bg=master.cget("bg"),
                          highlightthickness=0, cursor="hand2")
         self.value = bool(value)
+        self._pos = 1.0 if self.value else 0.0  # knob position, animated
+        self._hover = False
         self._command = command
         self.bind("<Button-1>", self._click)
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self._draw()
+
+    def _set_hover(self, hover):
+        self._hover = hover
         self._draw()
 
     def _draw(self):
         self.delete("all")
         w, h = self.W, self.H
         r = h / 2
-        fill = ACCENT if self.value else "#3a4154"
+        p = self._pos
+        fill = _mix(self.OFF, ACCENT, p)
+        if self._hover:
+            fill = _mix(fill, "#ffffff", 0.12)
         self.create_oval(1, 1, h - 1, h - 1, fill=fill, outline=fill)
         self.create_oval(w - h + 1, 1, w - 1, h - 1, fill=fill, outline=fill)
         self.create_rectangle(r, 1, w - r, h - 1, fill=fill, outline=fill)
-        x = w - r if self.value else r
-        knob = "#ffffff" if self.value else "#9aa2b4"
+        x = r + (w - h) * p
+        knob = _mix(self.OFF_KNOB, "#ffffff", p)
         self.create_oval(x - 7, r - 7, x + 7, r + 7, fill=knob, outline=knob)
+
+    def _animate(self):
+        try:
+            if not self.winfo_exists():
+                return
+            target = 1.0 if self.value else 0.0
+            step = 0.25 if target > self._pos else -0.25
+            self._pos = target if abs(target - self._pos) <= 0.25 else self._pos + step
+            self._draw()
+            if self._pos != target:
+                self.after(12, self._animate)
+        except tk.TclError:
+            pass  # destroyed mid-slide (page refreshed)
 
     def _click(self, _e):
         self.value = not self.value
-        self._draw()
+        self._animate()
         self._command(self.value)
 
 
@@ -585,8 +631,15 @@ class Slider(tk.Canvas):
             self.value = min(max(float(value), lo), hi)
         except (TypeError, ValueError):
             self.value = lo
+        self._hover = False
         self.bind("<Button-1>", self._drag)
         self.bind("<B1-Motion>", self._drag)
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self._draw()
+
+    def _set_hover(self, hover):
+        self._hover = hover
         self._draw()
 
     def _x(self):
@@ -598,8 +651,11 @@ class Slider(tk.Canvas):
         y = 11
         self.create_line(8, y, 8 + self.length, y, fill="#3a4154", width=3, capstyle="round")
         x = self._x()
-        self.create_line(8, y, x, y, fill="#40598f", width=3, capstyle="round")
-        self.create_oval(x - 7, y - 7, x + 7, y + 7, fill=ACCENT, outline="#9cbcff")
+        self.create_line(8, y, x, y, fill=ACCENT if self._hover else "#40598f", width=3,
+                         capstyle="round")
+        k = 8 if self._hover else 7
+        self.create_oval(x - k, y - k, x + k, y + k, fill=ACCENT_HOVER if self._hover else ACCENT,
+                         outline="#ffffff" if self._hover else "#9cbcff")
 
     def _drag(self, e):
         frac = min(max((e.x - 8) / self.length, 0.0), 1.0)
@@ -736,6 +792,12 @@ class ScrollPage(tk.Frame):
         if self.body.winfo_height() > self.canvas.winfo_height():
             self.canvas.yview_scroll(units, "units")
 
+    def restore(self, top):
+        """Scroll back to ``top`` (a yview fraction) after the body was rebuilt."""
+        self.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.canvas.yview_moveto(top)
+
     def scroll_to(self, widget):
         self.update_idletasks()
         total = max(1, self.body.winfo_height())
@@ -835,9 +897,8 @@ def _ask_string(root, title, prompt, initial=""):
 # ---------------------------------------------------------------------------
 TABS = [
     ("Main", "⌂"), ("Cast", "➚"), ("Shake", "◯"), ("Fish", "≫"),
-    ("Totem", "✦"), ("Reconnect", "⟳"), ("Discord", "✉"), ("Extra", "⚙"),
+    ("Totem", "✦"), ("Discord", "✉"), ("Extra", "⚙"),
 ]
-DIM_TABS = ("Reconnect",)  # not run by the core rewrite
 
 
 class HydraGUI:
@@ -848,6 +909,7 @@ class HydraGUI:
         self.log = log
         self._defaults = Config._load_defaults()["settings"]
         self._save_job = None
+        self._saved_hide = None
         self._hotkey_events: "queue.Queue[str]" = queue.Queue()
         self._rebind = None
         self._log_lines: deque = deque(maxlen=1000)
@@ -873,8 +935,7 @@ class HydraGUI:
         self.builders = {
             "Main": self._page_main, "Cast": self._page_cast, "Shake": self._page_shake,
             "Fish": self._page_fish, "Totem": self._page_totem,
-            "Reconnect": self._page_reconnect, "Discord": self._page_discord,
-            "Extra": self._page_extra,
+            "Discord": self._page_discord, "Extra": self._page_extra,
         }
         self.pages = {}
         for name, _icon in TABS:
@@ -898,9 +959,14 @@ class HydraGUI:
         self._tick()
 
     # -- persistence -----------------------------------------------------
+    WARM_KEYS = ("fish_rod_type", "fish_track_style", "fish_yolo_rod", "shake_style",
+                 "stellarwave_use_yolo")
+
     def set_setting(self, key, value):
         self.cfg.set(key, value)
         self.schedule_save()
+        if key.startswith(self.WARM_KEYS):  # have the new rod's model ready before it's needed
+            self.bot.warm_up()
 
     def schedule_save(self):
         if self._save_job:
@@ -912,15 +978,19 @@ class HydraGUI:
         try:
             self.cfg.save()
             self.saved_label.config(text="✓ Saved")
-            self.root.after(1800, lambda: self.saved_label.config(text=""))
+            if self._saved_hide:  # restart the fade-out so it doesn't blink off early
+                self.root.after_cancel(self._saved_hide)
+            self._saved_hide = self.root.after(1800, lambda: self.saved_label.config(text=""))
         except OSError as e:
             messagebox.showerror("Save failed", f"Could not write {self.cfg.path}:\n{e}")
 
     def refresh(self, *names):
         for name in names or self.pages:
             page = self.pages[name]
+            top = page.canvas.yview()[0]  # keep the user's place instead of jumping up
             page.clear()
             self.builders[name](page.body)
+            page.restore(top)
 
     # -- header / tabs -----------------------------------------------------
     def _build_header(self):
@@ -941,8 +1011,10 @@ class HydraGUI:
                                     highlightthickness=0)
         self.status_dot.pack(side="left", padx=(12, 6), pady=8)
         self._dot = self.status_dot.create_oval(1, 1, 9, 9, fill=STATUS_COLORS["red"], width=0)
+        # fixed widths: live status text changes many times a second and would
+        # otherwise make the whole header shuffle sideways
         self.status_label = tk.Label(pill, text="Idle", bg="#2a3042", fg=TEXT,
-                                     font=font(10, "bold"))
+                                     font=font(10, "bold"), width=12, anchor="w")
         self.status_label.pack(side="left", padx=(0, 12))
         for w in (pill, self.status_dot, self.status_label):
             w.bind("<Button-1>", lambda e: self.toggle())
@@ -952,12 +1024,14 @@ class HydraGUI:
         self.start_btn.pack(side="right", padx=(8, 0))
         tk.Label(hdr, text=f"V{__version__}", bg="#3a4152", fg=TEXT, font=font(9, "bold"),
                  padx=8, pady=3).pack(side="right", padx=(8, 4))
-        self.count_label = tk.Label(hdr, text="", bg=HEADER, fg=MUTED, font=font(9))
+        self.count_label = tk.Label(hdr, text="", bg=HEADER, fg=MUTED, font=font(9),
+                                    width=34, anchor="e")
         self.count_label.pack(side="right", padx=8)
         self.saved_label = tk.Label(hdr, text="", bg=HEADER, fg=STATUS_COLORS["green"],
                                     font=font(9, "bold"))
         self.saved_label.pack(side="right", padx=4)
-        self.sub_label = tk.Label(hdr, text="", bg=HEADER, fg=MUTED, font=font(9))
+        self.sub_label = tk.Label(hdr, text="", bg=HEADER, fg=MUTED, font=font(9),
+                                  width=26, anchor="e")
         self.sub_label.pack(side="right", padx=4)
         tk.Frame(self.root, bg=ACCENT, height=1).pack(fill="x")
 
@@ -982,11 +1056,7 @@ class HydraGUI:
         tk.Frame(self.root, bg=CARD_BORDER, height=1).pack(fill="x")
 
     def _tab_colors(self, name, hover=False):
-        if name == self.current:
-            return TEXT
-        if hover:
-            return TEXT if name not in DIM_TABS else MUTED
-        return DIM if name in DIM_TABS else MUTED
+        return TEXT if name == self.current or hover else MUTED
 
     def _tab_hover(self, name, hover):
         lbl, _line = self._tab_widgets[name]
@@ -1122,6 +1192,9 @@ class HydraGUI:
             right = c.row(label)
             Toggle(right, self.cfg.global_gui_settings.get(name, False),
                    lambda v, n=name: self._set_gui_pref(n, v)).pack(side="right")
+        right = c.row("Recording Mirror", "copy of the overlays OBS can record")
+        Toggle(right, self.cfg.global_gui_settings.get("Recording Mirror", False),
+               lambda v: self._set_gui_pref("Recording Mirror", v)).pack(side="right")
 
         c = self._areas_card = Card(body, "Detection Areas", "⛶")
         self._box_labels = {}
@@ -1148,6 +1221,20 @@ class HydraGUI:
                "so it never rests on the hotbar. The bot moves it back here before every "
                "cast, after each fish and after camera moves. Use Custom if your game "
                "view needs a different spot.")
+
+        c = Card(body, "Click Timing", "☝")
+        self._num(c, "Hover Before Click (ms)", "input_click_hover_ms", "int",
+                  sub="cursor rests on a shake/totem button before pressing")
+        self._num(c, "Click Hold (ms)", "input_click_hold_ms", "int",
+                  sub="button held down per click")
+        self._num(c, "Between Clicks (ms)", "input_click_gap_ms", "int",
+                  sub="gap between the clicks of a multi-click")
+        self._num(c, "Key Hold (ms)", "input_key_hold_ms", "int",
+                  sub="hotbar / bag key taps")
+        c.note("Roblox reads input once per frame (~17 ms at 60 FPS). A click or key tap "
+               "shorter than a frame, or a click in the same frame the cursor jumped, can be "
+               "missed. Raise these if shakes or hotbar switches get skipped at low FPS; "
+               "lower them for faster shakes. Applied from the next cycle.")
 
         c = Card(body, "Stages", "☰")
         states = self.cfg.bottom_button_states
@@ -1327,7 +1414,6 @@ class HydraGUI:
                 ("⧗", "Delay", "perfect_delay10"),
             ])
             c = Card(body, "Perfect Cast Release", "✧")
-            self._choice(c, "Release Style", "perfect_cast_release_style", ["Idiotproof"])
             self._slider(c, "Green Tolerance", "perfect_cast_green_color_tolerance",
                          0, 100, 1, kind="int")
             self._slider(c, "White Tolerance", "perfect_cast_white_color_tolerance",
@@ -1362,9 +1448,32 @@ class HydraGUI:
     # -- Shake -----------------------------------------------------------------
     def _page_shake(self, body):
         c = Card(body, "Shake Configuration", "◫")
-        self._choice(c, "Shake Style", "shake_style", ["Disabled", "Pixel"],
+        self._choice(c, "Shake Style", "shake_style", ["Disabled", "Pixel", "Navigation"],
                      on_change=lambda v: self.refresh("Shake"))
-        if self.cfg.get("shake_style") != "Pixel":
+        style = self.cfg.get("shake_style")
+        if style == "Navigation":
+            c = Card(body, "Navigation Shake Settings", "⏎")
+            self._choice(c, "Detect", "nav_detect_mode", ["Shake Button", "Any White"],
+                         sub="Shake Button: only the SHAKE labels count")
+            self._slider(c, "Button Scale", "nav_button_scale", 0.5, 2.0, 0.05)
+            self._slider(c, "Match Threshold", "nav_match_threshold", 0.4, 0.9, 0.01)
+            self._slider(c, "Color Tolerance", "nav_color_tolerance", 0, 100, 1, kind="int")
+            self._slider(c, "Scan FPS", "nav_scan_fps", 10, 1000, 10, kind="int",
+                         fmt=lambda v: f"{v} ({1000 / max(v, 1):.1f}ms)")
+            self._num(c, "Enter Interval (s)", "nav_enter_spam_rate",
+                      sub="time between Enter presses while circles show")
+            self._num(c, "Stuck Timeout (s)", "shake_stuck_timeout",
+                      sub="restart if circles stay up this long (0 = never)")
+            self._num(c, "Fail Cast Timeout (s)", "nav_fail_cast_timeout",
+                      sub="restart if no circles appear for this long")
+            c.note("Watches the shake area for shake buttons (their SHAKE label, or any white pixel "
+                   "with Any White) and presses Enter while they're on screen instead of clicking "
+                   "them. Button Scale is the label size vs a 1080p screen; Color Tolerance only "
+                   "applies to Any White. Turn "
+                   "on UI navigation in Roblox first (the \\ key by default) so the shake "
+                   "button is selected and Enter presses it.")
+            return
+        if style != "Pixel":
             c.note("Shake is disabled — after casting the bot waits for the reel "
                    "minigame to appear in the fish area.")
             return
@@ -1379,16 +1488,23 @@ class HydraGUI:
 
     # -- Fish ------------------------------------------------------------------
     def _page_fish(self, body):
-        style = self.cfg.get("fish_track_style", "Color")
+        rod = self.cfg.current_rod()
+        style = self.cfg.rod_setting("fish_track_style", "Color")
         c = Card(body, "Fish Configuration", "≫")
-        self._choice(c, "Fish Track Style", "fish_track_style",
-                     ["Disabled", "Color", "Line", "YOLO"],
-                     on_change=lambda v: self.refresh("Fish"))
-        if style == "YOLO":
-            self._choice(c, "YOLO Model", "fish_yolo_rod", self._yolo_models(), width=20)
         rods = self._rod_list()
         self._choice(c, "Rod Type", "fish_rod_type", rods, width=20,
                      on_change=lambda v: self.refresh("Fish"))
+        self._choice(c, "Fish Track Style", "fish_track_style",
+                     ["Disabled", "Color", "Line", "YOLO"], rod=True, sub=f"for {rod}",
+                     on_change=lambda v: self.refresh("Fish"))
+        if style == "YOLO":
+            model = self.cfg.rod_setting("fish_yolo_rod", "")
+            self._choice(c, "YOLO Model", "fish_yolo_rod", self._yolo_models(), rod=True,
+                         width=20, on_change=lambda v: self.refresh("Fish"))
+            ok, msg = self._yolo_status(model)
+            right = c.row("Model Status")
+            tk.Label(right, text=msg, bg=CARD, font=font(9, "bold"),
+                     fg=STATUS_COLORS["green"] if ok else DANGER).pack(side="right")
         c._separator()
         actions = tk.Frame(c.body, bg=CARD)
         actions.pack(fill="x", padx=10, pady=8)
@@ -1412,47 +1528,66 @@ class HydraGUI:
                          rod=True, kind="int")
             self._slider(c, "Fish Lost Timeout", "fish_lost_timeout", 0, 10, 0.5,
                          fmt=lambda v: f"{v:g}s", rod=True)
-            self._slider(c, "Bar Ratio From Side", "fish_bar_ratio_from_side", 0, 1, 0.05,
-                         rod=True)
-            self._choice(c, "Control Mode", "fish_control_mode", ["Steady", "Normal"], rod=True,
+            self._choice(c, "Control Mode", "fish_control_mode", ["Smooth", "Steady", "Normal"], rod=True,
                          on_change=lambda v: self.refresh("Fish"))
-            if self.cfg.rod_setting("fish_control_mode", "Steady") == "Steady":
+            if self.cfg.rod_setting("fish_control_mode", "Steady") == "Smooth":
+                self._smooth_rows(c)
+            elif self.cfg.rod_setting("fish_control_mode", "Steady") == "Steady":
                 self._steady_rows(c)
             else:
                 self._num(c, "KP", "fish_kp", rod=True)
                 self._num(c, "KD", "fish_kd", rod=True)
                 self._num(c, "PD Clamp", "fish_pd_clamp", rod=True)
-            self._toggle(c, "Bag Spam", "fish_bag_spam_enabled")
-            c.note("Bar Ratio and Bag Spam are saved for the original app; the core "
-                   "rewrite's reel loop doesn't use them.")
         elif style == "Line":
             c.subheader("Line Settings")
             self._slider(c, "Scan FPS", "fish_line_scan_fps", 10, 1000, 10, kind="int",
                          fmt=lambda v: f"{v} ({1000 / max(v, 1):.1f}ms)")
             self._slider(c, "Fish Lost Timeout", "fish_line_lost_timeout", 0, 10, 0.5,
                          fmt=lambda v: f"{v:g}s")
-            self._slider(c, "Bar Ratio", "fish_line_bar_ratio", 0, 1, 0.05)
-            self._slider(c, "Min Density", "fish_line_min_density", 0, 1, 0.05)
-            self._choice(c, "Control Mode", "fish_line_control_mode", ["Steady", "Normal"],
+            self._choice(c, "Control Mode", "fish_line_control_mode", ["Smooth", "Steady", "Normal"],
                          on_change=lambda v: self.refresh("Fish"))
-            if self.cfg.get("fish_line_control_mode", "Steady") == "Steady":
+            if self.cfg.get("fish_line_control_mode", "Steady") == "Smooth":
+                self._smooth_rows(c)
+            elif self.cfg.get("fish_line_control_mode", "Steady") == "Steady":
                 self._steady_rows(c)
             else:
                 self._num(c, "KP", "fish_line_kp")
                 self._num(c, "KD", "fish_line_kd")
                 self._num(c, "PD Clamp", "fish_line_pd_clamp")
-            c.note("Bar Ratio and Min Density are saved for the original app; the core "
-                   "rewrite's reel loop doesn't use them.")
         elif style == "YOLO":
             c.subheader("YOLO Settings")
-            self._slider(c, "Confidence", "fish_yolo_confidence", 0, 1, 0.05)
+            self._slider(c, "Confidence", "fish_yolo_confidence", 0, 1, 0.05, rod=True)
             self._slider(c, "Scan FPS", "fish_scan_fps", 10, 1000, 10, rod=True, kind="int",
                          fmt=lambda v: f"{v} ({1000 / max(v, 1):.1f}ms)")
             self._slider(c, "Fish Lost Timeout", "fish_lost_timeout", 0, 10, 0.5,
                          fmt=lambda v: f"{v:g}s", rod=True)
-            self._num(c, "KP", "fish_yolo_kp")
-            self._num(c, "KD", "fish_yolo_kd")
-            self._num(c, "PD Clamp", "fish_pd_clamp")
+            self._choice(c, "Control Mode", "fish_control_mode", ["Smooth", "Steady", "Normal"], rod=True,
+                         on_change=lambda v: self.refresh("Fish"))
+            if self.cfg.rod_setting("fish_control_mode", "Steady") == "Smooth":
+                self._smooth_rows(c)
+            elif self.cfg.rod_setting("fish_control_mode", "Steady") == "Steady":
+                self._steady_rows(c)
+            else:
+                self._num(c, "KP", "fish_yolo_kp", rod=True)
+                self._num(c, "KD", "fish_yolo_kd", rod=True)
+                self._num(c, "PD Clamp", "fish_pd_clamp", rod=True)
+
+    def _smooth_rows(self, c):
+        """Settings for Smooth control; see fish.SmoothTapper (all per rod)."""
+        self._num(c, "Bar Push (px/s²)", "fish_smooth_accel", rod=True,
+                  sub="starting guess, learned while fishing (1080p)")
+        self._slider(c, "Balance", "fish_smooth_balance", 0.1, 0.9, 0.01, rod=True,
+                     fmt=lambda v: f"{v:.0%} hold")
+        self._slider(c, "Lag (s)", "fish_smooth_latency", 0.0, 0.3, 0.01, rod=True,
+                     fmt=lambda v: f"{v * 1000:.0f} ms")
+        self._slider(c, "Stiffness", "fish_smooth_stiffness", 2.0, 12.0, 0.5, rod=True)
+        self._slider(c, "Damping", "fish_smooth_damping", 0.5, 1.5, 0.05, rod=True)
+        c.note("Smooth predicts where the bar is now (what the bot sees is ~0.1 s old) "
+               "and eases it onto the fish like a damped spring, tapping the mouse frame "
+               "by frame on its own thread. It learns how hard the bar answers the mouse "
+               "while fishing and notices reversed controls. If the bar still weaves, raise "
+               "Lag a little or lower Stiffness; if it lags behind a moving fish, raise "
+               "Stiffness. Damping 1 = no overshoot.")
 
     def _steady_rows(self, c):
         """Settings for Steady (quick-tap) control; see fish.SteadyTapper."""
@@ -1545,6 +1680,54 @@ class HydraGUI:
                          sub="needs ultralytics + 'YOLO rods/Stellarwave Signs.pt'")
             self._slider(c, "YOLO Confidence", "stellarwave_yolo_confidence", 0.1, 0.9, 0.05)
             self._slider(c, "Match Threshold", "stellarwave_match_threshold", 0.3, 0.9, 0.05)
+        elif cls is Noiseform:
+            c.note("A symbol (dark ⚠ triangle, white ! square or green ! circle) flashes in "
+                   "the middle of the screen, then three zones with those symbols appear in "
+                   "the bar for ~2.25 s; the bar has to sit on the matching one when they "
+                   "resolve (a wrong one shrinks the bar). Auto reads the flashed symbol; "
+                   "shortly before the zones resolve the bar is moved onto that zone, as close "
+                   "to the fish as that allows. Zones come from the YOLO model (Noiseform.pt), "
+                   "or from template matching with the Color/Line styles.")
+            self._toggle(c, "Zone Steering", cls.enable_key)
+            self._choice(c, "Cover Zone", "noiseform_zone_target",
+                         ["Auto", "Off"],
+                         sub="Auto = the symbol flashed on screen")
+            self._slider(c, "Lead Time", "noiseform_zone_lead", 0.2, 2.0, 0.05,
+                         fmt=lambda v: f"{v:.2f}s before")
+            self._num(c, "Zone Duration (s)", "noiseform_zone_duration",
+                      sub="zones appearing → resolving")
+            self._slider(c, "Template Threshold", "noiseform_match_threshold", 0.5, 0.95, 0.01)
+        elif cls is Duskwire:
+            c.note("The see-through track, the black bar with a faded side and the white note "
+                   "blinking in it throw off colour matching, so this rod finds the fish (the "
+                   "white line through the track) and the bar (the run darker than the track) "
+                   "by shape. The colours below aren't used while this is on.")
+            self._toggle(c, "Shape Detection", cls.enable_key)
+        elif cls is RecordBreaker:
+            c.note("A record pops up over the middle of the screen while reeling; a white "
+                   "marker runs round it and pressing the key with it on the yellow centre "
+                   "is a CRIT, on the pink zone a HIT (7 fill the LOCKED IN meter). The press "
+                   "is timed from the marker's speed, and the cursor is kept off the record - "
+                   "the reel's mouse holds would click it there.")
+            self._toggle(c, "Record Breaker Special", cls.enable_key,
+                         sub="off = plain reel, cursor not kept off the record")
+            self._toggle(c, "Hit Records", "record_breaker_hit_records")
+
+            def parse_key(text):
+                text = text.strip().lower()
+                if len(text) != 1 or not text.isprintable() or text == " ":
+                    raise ValueError("one key")
+                return text
+            right = c.row("Hit Key", "the key hint under the record")
+            self._entry(right, self.cfg.get("record_breaker_key", "f"),
+                        lambda v: self.set_setting("record_breaker_key", v),
+                        parse=parse_key, width=4).pack(side="right", ipady=3)
+            self._slider(c, "Input Lag", "record_breaker_lead_ms", 0, 150, 1,
+                         fmt=lambda v: f"{v:.0f} ms early", kind="int")
+            self._toggle(c, "Learn Input Lag", "record_breaker_learn_lead",
+                         sub="from where the marker stops after each press")
+            self._toggle(c, "Shape Detection", "record_breaker_shape_detection",
+                         sub="find bar + fish by shape; the colours below aren't used")
         if not self.cfg.get("rod_specials_enabled", True):
             c.note("Rod specials are turned off globally (rod_specials_enabled in Extra → "
                    "All Settings).")
@@ -1589,6 +1772,22 @@ class HydraGUI:
             return sorted(f for f in os.listdir(_resource_dir("YOLO rods")) if f.endswith(".pt"))
         except OSError:
             return []
+
+    def _yolo_status(self, model):
+        """(ok, message) for the Fish tab: can this model actually run?"""
+        import importlib.util
+        from .perception import _resource_dir
+        if not model:
+            return False, "no model chosen"
+        if not os.path.exists(os.path.join(_resource_dir("YOLO rods"), model)):
+            return False, f"'{model}' not in the YOLO rods folder"
+        try:
+            have = importlib.util.find_spec("ultralytics") is not None
+        except (ImportError, ValueError):
+            have = False
+        if not have:
+            return False, "ultralytics not installed (full build / pip install ultralytics)"
+        return True, "✓ ready"
 
     def _rod_list(self):
         """rod_types from the loaded config, plus built-in rods an older config lacks."""
@@ -1661,16 +1860,7 @@ class HydraGUI:
         self._num(c, "Bag Delay", "potion_bag_delay")
         self._num(c, "Equip Delay", "potion_equip_delay")
 
-    # -- Reconnect (stored only) / Discord ---------------------------------------
-    def _page_reconnect(self, body):
-        c = Card(body, "Auto Reconnect", "⟳")
-        c.note("Auto-reconnect isn't part of the core rewrite — these settings are saved "
-               "for the original app but not used here.")
-        self._toggle(c, "Enabled", "auto_reconnect_enabled")
-        self._num(c, "Check Every N Cycles", "auto_reconnect_check_every_n_cycles", "int")
-        self._num(c, "Reconnect Delay (s)", "auto_reconnect_delay")
-        self._num(c, "Post-Rejoin Delay (s)", "auto_reconnect_post_rejoin_delay")
-
+    # -- Discord -----------------------------------------------------------------
     def _page_discord(self, body):
         c = Card(body, "Discord Webhook", "✉")
         self._toggle(c, "Enabled", "discord_enabled", sub="send notifications while fishing")
@@ -1949,12 +2139,16 @@ class HydraGUI:
         dot = STATUS_COLORS.get(color)
         if dot is None:  # bot uses "white" for neutral states
             dot = STATUS_COLORS["green"] if self.bot.is_running else STATUS_COLORS["red"]
-        self.status_dot.itemconfigure(self._dot, fill=dot)
-        self.status_label.config(text=self.bot.status_text)
-        self.sub_label.config(text=self.bot.status_sub)
-        self.count_label.config(
-            text=f"Fish {self.bot.loop_count}  ·  Caught {self.bot.caught_count}  ·  "
-                 f"Cycles {self.bot._total_cycle_count}")
+        shown = (dot, self.bot.status_text, self.bot.status_sub, self.bot.loop_count,
+                 self.bot.caught_count, self.bot._total_cycle_count)
+        if shown != getattr(self, "_shown_status", None):  # skip redundant redraws
+            self._shown_status = shown
+            self.status_dot.itemconfigure(self._dot, fill=dot)
+            self.status_label.config(text=self.bot.status_text)
+            self.sub_label.config(text=self.bot.status_sub)
+            self.count_label.config(
+                text=f"Fish {self.bot.loop_count}  ·  Caught {self.bot.caught_count}  ·  "
+                     f"Cycles {self.bot._total_cycle_count}")
         self._drain_log()
         self.root.after(150, self._tick)
 
@@ -1976,8 +2170,6 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(prog="hydra_bot.gui")
     parser.add_argument("--config", default=os.path.join(_app_dir(), "config.json"))
-    parser.add_argument("--port", type=int, default=C.HYDRA_API_PORT)
-    parser.add_argument("--no-api", action="store_true", help="don't start the HTTP API")
     args = parser.parse_args(argv)
 
     log = GuiLog(sys.stdout)
@@ -1988,11 +2180,7 @@ def main(argv=None):
     print(" Starting Hydra (GUI)...")
     bot = HydraBot(args.config)
     print(f" Config: {bot.cfg.loaded_from or bot.cfg.path + ' (new, using defaults)'}")
-    if not args.no_api:
-        try:
-            start_api_server(bot, log, port=args.port)
-        except OSError as e:
-            print(f" HTTP API not started (port {args.port} busy?): {e}")
+    bot.warm_up()  # PyTorch + the rod's model load while the window opens
 
     root = tk.Tk()
     HydraGUI(root, bot, log)

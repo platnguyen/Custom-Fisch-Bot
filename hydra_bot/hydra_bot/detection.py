@@ -2,9 +2,8 @@
 
 Faithful reconstructions of the backend's module-level detection helpers
 (``find_green_full_scan``, ``find_green_tracking_box``,
-``find_white_below_green``, ``find_vertical_lines_in_frame``,
-``calculate_speed_and_predict``) plus the colour utilities used by the fish
-stages. All operate on BGR ``numpy`` frames.
+``find_white_below_green_both_edges``, ``find_vertical_lines_in_frame``) plus
+the colour utilities used by the fish stages. All operate on BGR ``numpy`` frames.
 """
 from __future__ import annotations
 
@@ -62,6 +61,68 @@ def find_white_pixel(frame: np.ndarray, tolerance: int) -> Optional[Tuple[int, i
         y, x = white[0]
         return int(x), int(y)
     return None
+
+
+class ShakeButtonFinder:
+    """Finds Fisch shake buttons by their white "SHAKE" label.
+
+    The button's dark disc is see-through (the player or a rod behind it shows
+    through) and gets a blue ring when UI navigation selects it, but the label
+    is always drawn solid white on top, so the label is what's matched. Bright
+    pixels are grouped into word-sized blobs and only those spots are template
+    matched, at full resolution - chat lines, fish names, the cursor or the
+    reel's "Click & Hold Anywhere!" don't look like the word.
+    """
+
+    def __init__(self, template: np.ndarray, scale: float = 1.0, threshold: float = 0.6):
+        if template.ndim == 3:
+            template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+        self.threshold = threshold
+        self.templates = []
+        for f in (0.85 * scale, scale, 1.15 * scale):  # Roblox UI scale varies a little
+            t = template if abs(f - 1) < 0.01 else cv2.resize(
+                template, None, fx=f, fy=f, interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_LINEAR)
+            self.templates.append(self._text_mask(t))
+        self.tw = max(t.shape[1] for t in self.templates)
+        self.th = max(t.shape[0] for t in self.templates)
+        self.min_w = 0.6 * min(t.shape[1] for t in self.templates)
+        self.min_h = 0.5 * min(t.shape[0] for t in self.templates)
+        self._join = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5))
+
+    @staticmethod
+    def _text_mask(gray: np.ndarray) -> np.ndarray:
+        return cv2.GaussianBlur(cv2.inRange(gray, 200, 255), (3, 3), 0).astype(np.float32)
+
+    def find(self, frame: np.ndarray) -> List[Tuple[int, int, float]]:
+        """[(cx, cy, score)] of each label found."""
+        if frame is None or frame.size == 0:
+            return []
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # letters -> one blob per word
+        words = cv2.dilate(cv2.inRange(gray, 200, 255), self._join)
+        n, _labels, stats, _c = cv2.connectedComponentsWithStats(words)
+        mask = None
+        found: List[Tuple[int, int, float]] = []
+        for i in range(1, n):
+            x, y, w, h, _area = stats[i]
+            if w < self.min_w or h < self.min_h or w > 4 * self.tw or h > 4 * self.th:
+                continue
+            if mask is None:
+                mask = self._text_mask(gray)
+            x0, y0 = max(0, x - 8), max(0, y - 8)
+            roi = mask[y0:y + h + 8, x0:x + w + 8]
+            best = (0.0, 0, 0)
+            for t in self.templates:
+                if t.shape[0] > roi.shape[0] or t.shape[1] > roi.shape[1]:
+                    continue
+                r = cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED)
+                r[~np.isfinite(r)] = 0
+                _, v, _, loc = cv2.minMaxLoc(r)
+                if v > best[0]:
+                    best = (v, x0 + loc[0] + t.shape[1] // 2, y0 + loc[1] + t.shape[0] // 2)
+            if best[0] >= self.threshold:
+                found.append((best[1], best[2], round(float(best[0]), 2)))
+        return found
 
 
 # ---------------------------------------------------------------------------
@@ -125,36 +186,6 @@ def find_green_tracking_box(
     )
 
 
-def find_white_below_green(frame, local_green_y, local_left_x, local_right_x,
-                           white_tolerance, white_bgr):
-    """Closest near-white pixel below the green marker, or None."""
-    if frame is None or frame.size == 0:
-        return None
-    scan_start_y = max(0, local_green_y)
-    scan_end_y = frame.shape[0]
-    if scan_start_y >= scan_end_y:
-        return None
-    scan_left_x = max(0, local_left_x)
-    scan_right_x = min(frame.shape[1], local_right_x + 1)
-    if scan_left_x >= scan_right_x:
-        return None
-    region = frame[scan_start_y:scan_end_y, scan_left_x:scan_right_x]
-    if region.size == 0:
-        return None
-    target = white_bgr.astype(np.int16)
-    diff = np.abs(region.astype(np.int16) - target)
-    max_diff = np.max(diff, axis=2)
-    white_mask = max_diff <= white_tolerance
-    if not np.any(white_mask):
-        return None
-    ys, xs = np.where(white_mask)
-    closest = int(np.argmin(ys))
-    return (scan_left_x + int(xs[closest]), scan_start_y + int(ys[closest]))
-
-
-# ---------------------------------------------------------------------------
-# Vertical-line detection (Line fish-track mode)
-# ---------------------------------------------------------------------------
 def find_white_below_green_both_edges(frame, local_green_y, local_left_x,
                                       local_right_x, white_tolerance, white_bgr):
     """Top and bottom near-white y below the green marker, or None.
@@ -187,6 +218,9 @@ def find_white_below_green_both_edges(frame, local_green_y, local_left_x,
     return white_y_top, white_y_bottom
 
 
+# ---------------------------------------------------------------------------
+# Vertical-line detection (Line fish-track mode)
+# ---------------------------------------------------------------------------
 def find_vertical_lines_in_frame(frame, expected_count=3, min_sep=10) -> List[int]:
     """Detect strong vertical edges (target line + bar edges).
 
@@ -230,23 +264,3 @@ def find_vertical_lines_in_frame(frame, expected_count=3, min_sep=10) -> List[in
             best_score = score
             best_lines = lines
     return sorted(best_lines[:expected_count]) if best_lines else []
-
-
-# ---------------------------------------------------------------------------
-# Velocity prediction (least-squares slope of white marker position)
-# ---------------------------------------------------------------------------
-def calculate_speed_and_predict(white_positions, timestamps) -> Optional[float]:
-    """Linear-regression velocity (px/s) of the marker; None if degenerate."""
-    if len(white_positions) < 2:
-        return None
-    n = len(white_positions)
-    y_values = [pos for pos in white_positions]
-    t0 = timestamps[0]
-    time_values = [t - t0 for t in timestamps]
-    mean_t = sum(time_values) / n
-    mean_y = sum(y_values) / n
-    numerator = sum((t - mean_t) * (y - mean_y) for t, y in zip(time_values, y_values))
-    denominator = sum((t - mean_t) ** 2 for t in time_values)
-    if abs(denominator) < 0.0001:
-        return None
-    return numerator / denominator

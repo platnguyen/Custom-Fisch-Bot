@@ -16,6 +16,9 @@ python -m PyInstaller --noconfirm --clean --windowed --onedir --name HydraGUI ^
 
 REM Ship the user's config + model/template folders next to the exe.
 if exist config.json copy /y config.json dist\HydraGUI\ >nul
+REM (they sit next to this script; older layouts had them one folder up)
+if exist "YOLO rods" xcopy /e /i /y "YOLO rods" "dist\HydraGUI\YOLO rods" >nul
+if exist "Detection" xcopy /e /i /y "Detection" "dist\HydraGUI\Detection" >nul
 if exist "..\YOLO rods" xcopy /e /i /y "..\YOLO rods" "dist\HydraGUI\YOLO rods" >nul
 if exist "..\Detection" xcopy /e /i /y "..\Detection" "dist\HydraGUI\Detection" >nul
 

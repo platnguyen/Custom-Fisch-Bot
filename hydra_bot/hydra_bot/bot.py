@@ -1,4 +1,4 @@
-"""HydraBot - the headless orchestrator.
+"""HydraBot - the cycle orchestrator.
 
 Reconstruction of the backend's ``run_bot_cycle`` / ``_execute_start_block``
 orchestration, minus the Tk GUI. The original schedules each cycle with
@@ -43,10 +43,6 @@ class HydraBot:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
-        # coordinate scaling (boxes already stored in screen px -> identity)
-        self.scale_x = 1.0
-        self.scale_y = 1.0
-
         try:
             self.screen_width, self.screen_height = screen_size()
         except Exception:
@@ -64,7 +60,7 @@ class HydraBot:
         self.started_at: Optional[float] = None
         self._park_warned = False
 
-        # status exposed via the HTTP API
+        # status shown in the GUI header and the overlay
         self.status_text = "Idle"
         self.status_color = "white"
         self.status_sub = ""
@@ -73,7 +69,7 @@ class HydraBot:
 
         self.notifier = DiscordNotifier(self)
 
-    # -- public control (also used by the HTTP API) -----------------------
+    # -- public control ----------------------------------------------------
     @property
     def is_running(self) -> bool:
         return self._running
@@ -107,6 +103,35 @@ class HydraBot:
         else:
             self.start()
         return self._running
+
+    def warm_up(self) -> None:
+        """Load what the current rod needs in the background - the PyTorch
+        import, its YOLO model(s) and their first inference - so the first fish
+        doesn't wait on it. Called at launch and when the rod changes."""
+        threading.Thread(target=self._warm_up, daemon=True, name="warm-up").start()
+
+    def _warm_up(self) -> None:
+        from .stages import rod_specials
+        s = self.cfg
+        P.YOLO_THREADS = max(1, int(s.get("yolo_cpu_threads", 2)))
+        start = time.time()
+        loaded = []
+        try:
+            if s.rod_setting("fish_track_style", "Color") == "YOLO":
+                name = s.rod_setting("fish_yolo_rod", "Tryhard Rod.pt")
+                P.get_yolo_detector(name)
+                loaded.append(name)
+            special = rod_specials.special_for_rod(s.current_rod())
+            if (special is rod_specials.StellarwaveMelody and s.get("rod_specials_enabled", True)
+                    and s.get("stellarwave_use_yolo", True)):
+                rod_specials.ZodiacYolo.shared()
+                loaded.append(rod_specials.ZodiacYolo.MODEL)
+            if s.get("shake_style") == "Navigation":
+                shake_stage._shake_button_finder(s)
+        except Exception as e:
+            print(f" Warm-up: {e}")
+        if loaded:
+            print(f" Ready: {', '.join(loaded)} loaded in {time.time() - start:.1f}s")
 
     def quit(self) -> None:
         if self._running:
@@ -147,7 +172,29 @@ class HydraBot:
         Custom: ``cursor_park_x/y`` (screen px). Auto: centred over the shake
         area, a little below its top edge, and always well above the reel bar,
         so it can never sit on the hotbar (which is below the reel bar).
+        Record Breaker: never on the record that pops up over the middle of
+        the screen - the reel's mouse holds would click it there.
         """
+        x, y = self._park_point()
+        if self._record_breaker_on() and self.cfg.fish_box:
+            from .stages import rod_specials
+            nx, ny = rod_specials.off_record(x, y, self.cfg.fish_box,
+                                             self.screen_height / 1080.0, self.screen_width)
+            if (nx, ny) != (x, y) and not getattr(self, "_record_park_noted", False):
+                self._record_park_noted = True
+                print(f"    Park point {x, y} is on Record Breaker's record - "
+                      f"using {nx, ny} instead")
+            x, y = nx, ny
+        return x, y
+
+    def _record_breaker_on(self) -> bool:
+        from .stages import rod_specials
+        s = self.cfg
+        return (rod_specials.special_for_rod(s.current_rod()) is rod_specials.RecordBreaker
+                and s.get("rod_specials_enabled", True)
+                and s.get(rod_specials.RecordBreaker.enable_key, True))
+
+    def _park_point(self) -> tuple[int, int]:
         s = self.cfg
         sw, sh = self.screen_width, self.screen_height
         if s.get("cursor_park_mode", "Auto") == "Custom":
@@ -204,6 +251,7 @@ class HydraBot:
 
     def _run_cycle(self) -> None:
         self._total_cycle_count += 1
+        self.input.configure(self.cfg)  # click timings edited while running apply next cycle
         self._execute_start_block()
         if not self.running():
             return
@@ -241,7 +289,7 @@ class HydraBot:
             return
 
         # Auto mode: scan the fish area for the minigame colours, then reel.
-        track = self.cfg.get("fish_track_style", "Color")
+        track = self.cfg.rod_setting("fish_track_style", "Color")
         if track != "Disabled" and self._enabled("Fish"):
             if self._wait_for_fish():
                 self.status("Fish Stage")
@@ -298,8 +346,66 @@ class HydraBot:
         if d3 > 0:
             self.sleep(d3)
 
+    def reel_detector(self):
+        """A ``frame -> bool`` telling whether a fish-area frame shows the reel
+        minigame, or None when there's nothing to look for.
+
+        Colour/Line: the target line colour shows up. YOLO: the rod model sees
+        both the fish and the bar. Stellarwave Melody: also its zodiac row
+        above the bar, which doesn't depend on the rod's colours. Duskwire /
+        Record Breaker: their own fish/bar detection finds both (Duskwire's
+        white target colour also matches the scenery drawn into the fish box).
+        """
+        from .stages import rod_specials
+        s = self.cfg
+        style = s.rod_setting("fish_track_style", "Color")
+        k = self.screen_height / 1080.0
+        if (style != "YOLO" and rod_specials.special_for_rod(s.current_rod()) is rod_specials.Duskwire
+                and s.get("rod_specials_enabled", True)
+                and s.get(rod_specials.Duskwire.enable_key, True)):
+            return lambda frame: None not in rod_specials.find_duskwire(frame, k)
+        if (style != "YOLO" and self._record_breaker_on()
+                and s.get("record_breaker_shape_detection", True)):
+            return lambda frame: None not in rod_specials.find_record_breaker(frame, k)
+        target_color = s.rod_color("fish_target_line_color")
+        target_tol = s.rod_tolerance("fish_target_line_tolerance")
+        yolo = None
+        if style == "YOLO":
+            try:
+                yolo = P.get_yolo_detector(s.rod_setting("fish_yolo_rod", "Tryhard Rod.pt"))
+            except Exception as e:
+                print(f" YOLO unavailable ({e}); waiting on the target colour instead")
+        conf = s.rod_setting("fish_yolo_confidence", 0.25)
+        seen = None
+        if yolo is not None:
+            def seen(frame) -> bool:
+                icon, _bl, _br, bar = yolo.detect(frame, conf)
+                return icon is not None and bar is not None
+        elif target_color:
+            seen = lambda frame: D.detect_color_count(frame, target_color, target_tol) > 0
+        row = self._zodiac_row_watch()
+        if row is None:
+            return seen
+        if seen is None:
+            return lambda frame: row()
+        return lambda frame: seen(frame) or row()
+
+    def _zodiac_row_watch(self):
+        """Stellarwave's zodiac row as a reel-start signal, or None for other rods."""
+        from .stages import rod_specials
+        s = self.cfg
+        cls = rod_specials.special_for_rod(s.current_rod())
+        if (cls is not rod_specials.StellarwaveMelody or not s.fish_box
+                or not s.get("rod_specials_enabled", True) or not s.get(cls.enable_key, True)):
+            return None
+        try:
+            return rod_specials.ZodiacRowWatch(s.fish_box)
+        except Exception as e:
+            print(f" Zodiac row watch unavailable ({e})")
+            return None
+
     def _wait_for_fish(self) -> bool:
-        """Poll the fish area until the minigame colours appear or timeout."""
+        """Poll the fish area until the minigame appears or timeout."""
         s = self.cfg
         style = s.get("shake_style", "Pixel")
         if style == "Navigation":
@@ -309,18 +415,15 @@ class HydraBot:
         box = self.cfg.fish_box
         if not box:
             return False
+        seen = self.reel_detector() or (lambda frame: False)
         use_mss = s.get("shake_capture_mode", "MSS") == "MSS"
         cam = Capture(box, use_mss=use_mss)
         start = time.time()
-        rod = s.current_rod()
-        target_color = s.rod_color("fish_target_line_color")
-        target_tol = s.rod_tolerance("fish_target_line_tolerance")
         try:
             while self.running() and (time.time() - start) < timeout:
                 frame = cam.grab()
-                if frame is not None and target_color:
-                    if D.detect_color_count(frame, target_color, target_tol) > 0:
-                        return True
+                if frame is not None and seen(frame):
+                    return True
                 time.sleep(0.01)
             return False
         finally:

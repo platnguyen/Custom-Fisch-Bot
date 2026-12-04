@@ -22,16 +22,8 @@ WHEEL_DELTA = 120
 # Timing (seconds) — recovered module-level constants
 # ---------------------------------------------------------------------------
 INTERRUPTIBLE_SLEEP_CHECK_INTERVAL = 0.05
-SCROLL_ZOOM_STEP_DELAY = 0.05
-CAMERA_CLEANUP_DELAY = 0.025
 MOUSE_SMOOTH_DELAY = 0.0005
-LOOK_ACTION_DELAY = 0.01
 BOT_CYCLE_CHECK_INTERVAL = 0.05  # original schedules 50 ms via tk.after
-
-# ---------------------------------------------------------------------------
-# Networking
-# ---------------------------------------------------------------------------
-HYDRA_API_PORT = 9760
 
 # ---------------------------------------------------------------------------
 # Reference colours (BGR), as used by the perfect-cast solver
@@ -48,5 +40,3 @@ AVAILABLE_HOTKEYS = (
     + [str(d) for d in range(10)]
     + [f"F{i}" for i in range(1, 13)]
 )
-
-YOUTUBE_CHANNEL_URL = "https://www.youtube.com/@repetitives1?sub_confirmation=1"

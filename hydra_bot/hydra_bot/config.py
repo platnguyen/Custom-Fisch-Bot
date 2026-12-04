@@ -4,7 +4,7 @@ Mirrors the original backend's config handling:
 
 * The on-disk file is ``config.json`` with top-level keys ``settings``,
   ``global_gui_settings``, ``hotkeys``, ``fish_box``, ``shake_box``,
-  ``totem_box``, ``exit_box``, ``bottom_button_states`` plus a couple of flags.
+  ``totem_box``, ``bottom_button_states`` and ``webhook_url``.
 * ``settings`` holds ~490 flat keys. Many support *per-rod overrides* of the
   form ``<base_key>_<RodName>`` (e.g. ``fish_kp_Tryhard``); lookups fall back
   to the base key, then to a caller default.
@@ -71,12 +71,11 @@ class Config:
                     ):
                         if isinstance(on_disk.get(key), dict):
                             doc.setdefault(key, {}).update(on_disk[key])
-                    for key in ("fish_box", "shake_box", "totem_box", "exit_box"):
+                    for key in ("fish_box", "shake_box", "totem_box"):
                         if key in on_disk:
                             doc[key] = on_disk[key]
-                    for key in ("tos_accepted", "subscribed", "webhook_url"):
-                        if key in on_disk:
-                            doc[key] = on_disk[key]
+                    if "webhook_url" in on_disk:
+                        doc["webhook_url"] = on_disk["webhook_url"]
                     self.path = location
                     self.loaded_from = location
                     self._doc = doc
@@ -143,10 +142,6 @@ class Config:
     @property
     def totem_box(self):
         return self._doc.get("totem_box")
-
-    @property
-    def exit_box(self):
-        return self._doc.get("exit_box")
 
     @property
     def bottom_button_states(self) -> Dict[str, bool]:

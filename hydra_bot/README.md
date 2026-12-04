@@ -1,4 +1,4 @@
-# hydra_bot — core rewrite
+e# hydra_bot — core rewrite
 
 A clean-room Python rewrite of the **core** of the Hydra fishing macro,
 reconstructed from the decompiled `HydraBackend.exe`.
@@ -21,8 +21,9 @@ reconstructed from the decompiled `HydraBackend.exe`.
 | `Detection/{sun,moon}.png` | templates for totem day/night detection |
 | `config.json` | ~490 settings + detection boxes |
 
-The GUI runs the backend with `--headless` and drives it over a **localhost
-HTTP API on port 9760**. This rewrite reproduces that backend + API.
+The GUI ran the backend with `--headless` and drove it over a localhost HTTP
+API. This rewrite reproduces the backend and replaces both with one in-process
+Tk GUI.
 
 ## What was rebuilt (and what wasn't)
 
@@ -34,17 +35,18 @@ rewrite covers the **core bot** and **omits the cosmetic layer**:
 - Main cycle orchestration (`run_bot_cycle`)
 - **Cast**: Normal + Perfect, including the Perfect-Cast *Idiotproof* release
   solver (green-bobber tracking + white-fill prediction)
-- **Shake**: Pixel mode + the "fish hooked" exit probe
+- **Shake**: Pixel mode, Navigation mode (presses Enter while shake buttons show - found by their "SHAKE" label, `Detection/shake_text.png`, so chat, name labels and the cursor don't count; needs Roblox UI navigation on) + the "fish hooked" exit probe. Both modes also leave for the reel as soon as the reel minigame shows in the fish area
 - **Fish (reel)**: the PD control loop for **Color / Line / YOLO** tracking
 - **Totem** (day/night template match + item use), **Potion**, **Misc** loadout
 - `config.json` loading with per-rod overrides (`<key>_<Rod>`)
-- The full **HTTP control API**
 - **Discord webhook** notifications (`discord.py`)
 
 **Omitted** (cosmetic / out of scope): the Tk starfield GUI, the in-app
-shop/rebirth/passive-income meta-game, auto-reconnect, and the
-Circle/Navigation shake styles and Prediction/GigaSigma/Velocity release styles (Pixel + Idiotproof are the
+shop/rebirth/passive-income meta-game, the HTTP API, auto-reconnect, and the
+Circle shake style and Prediction/GigaSigma/Velocity release styles (Pixel + Idiotproof are the
 defaults; the others share the same loops and differ only in threshold maths).
+Their settings and GUI controls are gone too, so everything left in the GUI
+and `config.json` is something the bot actually reads.
 
 ## Layout
 
@@ -58,14 +60,15 @@ hydra_bot/
   perception.py    fish colour/line perception, YOLO, day/night match
   stages/
     cast.py        normal + perfect cast + idiotproof release
-    shake.py       pixel shake + exit check
+    shake.py       pixel / navigation shake + exit check
     fish.py        PD reel controller (Color/Line/YOLO)
     totem.py       day/night totem actions
     potion.py      potion use
   bot.py           HydraBot: state + cycle orchestration
   discord.py       Discord webhook notifier (background thread)
-  api.py           localhost HTTP control API
-  __main__.py      `python -m hydra_bot --headless`
+  gui.py           the desktop GUI (HydraGUI.exe)
+  overlay.py       on-screen indicators over Roblox
+  __main__.py      `python -m hydra_bot` (opens the GUI)
   default_config.json   the recovered defaults
 ```
 
@@ -86,51 +89,22 @@ The GUI runs the bot in-process and saves every change to `config.json`
 detection areas, cursor park point, stage toggles, loadout), **Cast** (style + step sequence),
 **Shake**, **Fish** (track style, add/delete rods, per-rod colours with a
 click-to-pick screen eyedropper, per-rod reel tuning), **Totem** (+ potions),
-**Discord** (webhook notifications + test button), **Reconnect** (settings
-stored only), **Extra** (reload/reset,
+**Discord** (webhook notifications + test button), **Extra** (reload/reset,
 searchable editor for every key, live log). Global hotkeys still work while
 Roblox is focused: F3 start/stop, F1 change area, F4 exit (all rebindable).
 
-## Running (headless / API)
+## Running from source
 
 The bot targets **Windows + Roblox** (it sends OS input and captures the
 screen), exactly like the original. On Windows:
 
 ```bash
 pip install -r requirements.txt
-python -m hydra_bot --headless --config config.json          # API only
-python -m hydra_bot --headless --autostart                   # start fishing now
+python run_gui.py          # or: python -m hydra_bot
 ```
 
-Then drive it over HTTP (this is what the Tauri GUI does):
-
-```bash
-curl http://127.0.0.1:9760/health
-curl http://127.0.0.1:9760/state
-curl -X POST http://127.0.0.1:9760/command -d '{"action":"toggle_start_stop"}'
-curl -X POST http://127.0.0.1:9760/command -d '{"action":"set_setting","key":"cast_mode","value":"Perfect"}'
-```
-
-The pure-logic layer (config, detection, perception, PD control, API) imports
-and runs on any OS; only `win_input` and live capture require Windows + a
-display.
-
-## HTTP API
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/health` | liveness |
-| GET | `/state` | run state, status, loop/cycle counts, rod |
-| GET | `/config` | full config document |
-| GET | `/yolo_models` | available `.pt` files |
-| GET | `/logs` | recent log lines |
-| POST | `/config` | replace + save config document |
-| POST | `/command` | run an action (below) |
-
-`/command` actions: `toggle_start_stop`, `set_setting {key,value}`,
-`set_gui_setting {key,value}`, `reload_config`, `save_full_config {config}`,
-`reset_config`, `quit_app`, `test_webhook` (sends a test message; returns
-`{"status": "ok"|"error", "message": ...}`).
+The pure-logic layer (config, detection, perception, PD control) imports and
+runs on any OS; only `win_input` and live capture require Windows + a display.
 
 ## Cursor parking
 
@@ -148,9 +122,20 @@ bot waits a frame, checks with `GetCursorPos`, and retries.
 * **Custom**: click *Pick* and click anywhere on the game view
   (`cursor_park_x/y`). The area below the reel bar is shaded as a no-go zone.
 
-Totem and potion clicks use the same point. The headless backend now also
-enables per-monitor DPI awareness (the GUI already did), so display scaling no
-longer shifts cursor positions.
+Totem and potion clicks use the same point. The GUI enables per-monitor DPI
+awareness, so display scaling doesn't shift cursor positions.
+
+## Click timing
+
+Roblox reads input once per rendered frame. A click whose press and release
+land in the same frame, or that arrives in the frame the cursor jumped onto a
+button, can be dropped or go to whatever was hovered before; the same goes for
+very short key taps. So every click (shake, totem, potion) moves onto the
+target, rests there for a frame, then holds the button across a frame, and key
+taps (hotbar, equipment bag) are held too. Tune on the Main tab → *Click
+Timing* (`input_click_hover_ms` 17, `input_click_hold_ms` 20,
+`input_click_gap_ms` 30, `input_key_hold_ms` 25); raise them if shakes or
+hotbar switches get skipped at low FPS.
 
 ## Discord webhooks
 
@@ -170,8 +155,8 @@ rod, loops, fish caught, cycles, runtime, fish/hour and current status; the
 | `discord_ping_user_id` | user to @mention on errors |
 
 Sending happens on a background thread, so the bot never waits on the network;
-rate limits (HTTP 429) are retried. **Send Test** (or the `test_webhook` API
-action) posts one message and reports the result. The shipped defaults have no
+rate limits (HTTP 429) are retried. **Send Test** posts one message and
+reports the result. The shipped defaults have no
 webhook and notifications off.
 
 ## Rod specials (`stages/rod_specials.py`)
@@ -184,18 +169,76 @@ when that rod is selected; `rod_specials_enabled` turns them all off):
 |-----|----------------------|-------------------|
 | **Pinions Aria** | Music notes fall straight down onto the bar (~1.4 s); catching one with the bar raises progress speed | Finds notes above the bar by `pinions_note_color_1`, steers the bar under the lowest one while keeping the fish inside the bar (`pinions_note_threshold` = max chase distance) |
 | **Halibut Harpoon** | Harpoon volleys (black arrows) and red slashes cross the bar | Only a tall vertical line counts as the fish line; ignores the box borders and big jumps, and holds the last position through slashes (`halibut_*`) |
-| **Stellarwave Melody** | Zodiac signs scroll through the bar; touching them in order (♈ ♉ ♊ …) lights the stars above | Reads the lit-star count, cuts the next sign from the top row, finds it in the bar by template matching and moves the cursor onto it (+ click) (`stellarwave_*`) |
+| **Stellarwave Melody** | Zodiac signs scroll through the bar; touching them in order (♈ ♉ ♊ …) lights the stars above | Reads the lit-star count, cuts the next sign from the top row, finds it in the bar (YOLO `Stellarwave Signs.pt`, or template matching) and moves the cursor onto it (+ click) (`stellarwave_*`). The reel counts as started once the zodiac row shows above the fish box, whatever the rod's colours are set to (the new-look reel has none the defaults match). YOLO hits below the confidence setting still count where the same sign was seen confidently in the last 1.5 s, since the fish icon passing over a sign drops its score |
+| **Noiseform** | A symbol flashes three times over the middle of the screen (dark ⚠ triangle, white ! square or green ! circle), then three zones with those symbols appear in the bar for ~2.25 s; the bar must sit on the matching zone when they resolve. A match advances the catch; a wrong one shrinks the bar (to 110-200 px of ~250 in every recorded case) | `ZoneIndicatorWatcher` watches the indicator area (from the fish box: centred over it, ~317 px above, at 1080p) on its own thread against a running background and labels each flash by how the area changed - darker = warning, brighter = grey, greener = green (13/13 recorded events). `noiseform_zone_target` **Auto** (default; older fixed choices count as Auto - a fixed zone is wrong 2 times in 3, only Off opts out): the zones' arrival picks the flashed symbol (warning if it was missed). Zones come from the YOLO model or template matching; `noiseform_zone_lead` s plus the travel time (distance / 350 px/s) before they resolve, the bar is moved onto the target zone and stays committed, keeping off the others where the gap allows and aiming inside the middle half of that range nearest the fish. The fish is found first by a pixel rule - it's the only thin dark line poking out above *and* below the track (darker than the scenery 10-16 px either side, so a dark background doesn't fool it); the reel loop captures ~22 px (1080p) above and below the fish box - and by YOLO only when that isn't clear-cut: on or next to a zone the model missed the fish for 1.2 s or put it on an edge (55-78 px off). The rule found the fish in ~90% of reel frames of six recordings and was right every time the two disagreed. |
+| **Duskwire** | No extra mechanic, but the reel beats colour matching: the track is see-through (its grey follows the scenery), the bar is black with a faded left side, the fish is a white line, and a white note blinks inside the bar. With fixed colours the bar was 25+ px off in 59% of a recording's reel frames (median 32 px), the note dragged the fish off, and the white scenery in the fish box counted as a fish when no reel was up | Finds both by shape instead of colour (`find_duskwire`, `duskwire_detection_enabled`): the fish is the thin white line through 80% of the track's rows with track or bar beside it (the note is half that tall); the bar is the widest run of columns darker than the track, bridging the line and note. The auto reel-start check uses it too. Right in all 1374 reel frames of the recording and no false hits outside the reel, at ~0.5 ms a frame - no YOLO model needed. The rod's colour settings are ignored while it's on |
+| **Record Breaker** | ~3 s into each reel (then every ~8.5 s) a vinyl record pops up over the middle of the screen. A white marker runs round its rim clockwise from 12 o'clock (one turn a second, sometimes half that) and a pink zone with a yellow centre sits at a random angle; pressing **F** (the key hint under the record) with the marker within ~5° of the yellow centre is CRIT!, within ~19° (the pink zone) HIT!, otherwise MISS (44 recorded presses, no exceptions). Hits fill the 7-step "LOCKED IN" meter above the bar. The record is also a button, so the reel's mouse holds click it whenever the cursor is on it | `RecordWatcher` grabs the area around the record (from the fish box: centred, 519 px above its middle at 1080p) on its own thread, finds the black disk, reads the marker and zone angles, fits the marker's angle against time and presses `record_breaker_key` `record_breaker_lead_ms` (input lag, 30) before it reaches the zone's centre - on the recordings the predicted press was within 1.4° of the centre (the CRIT window is ±5°). The marker stops where a press was judged, so with `record_breaker_learn_lead` the lag is corrected by half the error after every record (logged as `[Record Breaker] CRIT - marker stopped ...`); if the marker keeps turning 0.45 s after a press it presses once more and says so. The cursor never rests on the record: the park point (Auto or Custom) is moved sideways out of a square around it, and the cursor is checked each time a record pops up. The reel is found by shape (`find_record_breaker`, `record_breaker_shape_detection`): the bar is the widest run of salmon columns in the rows of the near-black track, the fish the thin grey line - found in every reel frame of three recordings, where loose colour matching also picks up the red splatter art around the bar |
+
+## Noiseform YOLO model (`YOLO rods/Noiseform.pt`)
+
+Noiseform's fish is a thick dark line and its bar is a dark outline, which the
+colour styles can't separate, so the rod uses the **YOLO** track style (set per
+rod; picking the rod on the Fish tab switches it). The model has five classes:
+`icon` (fish), `bar`, and the zones `warn` / `grey` / `green`. It was trained
+from three 1080p recordings with `tools/train_noiseform.py`, which labels frames
+automatically (fish = the dark line poking out above and below the track,
+bar = two thin outline lines a set width apart - the bar can shrink after a zone
+event, so each frame takes the best fitting of the video's common widths and
+short-bar frames are oversampled - zones = template matches),
+skips anything ambiguous, and trains on fish-box-like strips with random
+margins, so any fish box drawn around the bar works. To retrain with more
+recordings (needs `pip install ultralytics`):
+
+```bash
+python tools/train_noiseform.py rec1.mp4 rec2.mp4 ... --epochs 60
+# or fine-tune the current model (much faster):
+python tools/train_noiseform.py rec1.mp4 ... --epochs 25 --weights "YOLO rods/Noiseform.pt"
+```
+
+It writes `noiseform_dataset/preview.jpg` (check the boxes) and copies the
+best weights to `YOLO rods/Noiseform.pt`. YOLO needs the **full** build
+(`build_exe.bat full`) or `ultralytics` installed; the Fish tab shows whether
+the chosen model can run. Track style, YOLO model, confidence and gains are
+all per rod now (`fish_track_style_<Rod>`, `fish_yolo_rod_<Rod>`, ...), and
+models are loaded once per session instead of every fish - in the background
+right after launch (and when the rod changes), so the first fish doesn't wait
+for PyTorch; the log says `Ready: <model> loaded in Ns`.
 
 ## Overlays (`overlay.py`)
 
 The three overlay switches on the Main tab (GUI Settings) draw indicators over
 Roblox while the bot runs: a **status pill** (stage, hold/release, error,
 counts), a **fishing overlay** (bar brackets, fish/bar/steering markers on a
-rail under the bar, HOLD/RELEASE, plus Pinions note, Halibut "line hidden" and
-Stellarwave sign-aim markers) and a **perfect-cast gauge** (fill, predicted
+rail under the bar, HOLD/RELEASE, plus Pinions note, Halibut "line hidden",
+Stellarwave sign-aim and Noiseform zone/countdown markers) and a **perfect-cast gauge** (fill, predicted
 fill, release threshold). The window is click-through and excluded from screen
 capture so the bot never sees its own drawings; where capture exclusion isn't
 supported only the status pill is shown.
+
+### Recording the overlays in OBS
+
+Capture exclusion hides the overlay from OBS too. Turn on **Recording Mirror**
+(Main tab, GUI Settings) and the same indicators are also drawn on a solid
+green window named `Hydra Recording Mirror`, kept *behind* every other window
+so neither the bot nor OBS Display Capture ever sees it. In OBS:
+
+1. Keep your Display Capture (or Game Capture) source for the game.
+2. Add a **Window Capture** source above it, window `[python.exe / HydraGUI.exe]:
+   Hydra Recording Mirror`, Capture Method **Windows 10 (1903 and up)** (the
+   BitBlt method can't capture a covered window). Untick "Capture Cursor".
+3. Right-click it → Filters → Effect Filters → **Color Key**, Key Color Type
+   *Green* (or custom `#00FF00`), Similarity ~40-80, Smoothness ~10-30.
+4. Make it the same size/position as the game source (Edit Transform → Fit to
+   screen). On multi-monitor setups the mirror spans the whole virtual desktop,
+   so crop it to the monitor Roblox is on.
+
+The mirror window exists whenever the Recording Mirror switch is on (markers are
+only drawn while the bot runs), so OBS can list it. If it's missing from the
+Window Capture list: make sure the switch is on, close and reopen the source's
+properties to refresh the list, and if you use `HydraGUI.exe` rebuild it after
+updating the code. Roblox must cover the area the markers are drawn in
+(fullscreen / maximized) - otherwise the green may show through on your desktop.
+It never covers the game, so it can't affect detection.
 
 ## Reel control law (recovered)
 
@@ -208,6 +251,42 @@ hold_mouse   = control > 0
 ```
 with far-left → force release and far-right → force hold. Gains `kp/kd/pd_clamp`
 and scan FPS are per-rod (`fish_kp_<Rod>` etc.).
+
+That's the **Normal** control mode. **Steady** feathers the mouse with quick
+taps (`fish.SteadyTapper`). **Smooth** (`fish.SmoothTapper`, the Noiseform
+default) is built on the bar physics measured from recordings: a hold pushes
+the bar much harder (~2500 px/s² at 1080p) than a release pulls it back
+(~900), top speed ~700 px/s, walls bounce it back at ~half speed, and what the
+bot sees is 60-150 ms old by the time its input lands. Steady's ±90 px weave
+in the recordings is what a simulator with those numbers predicts for it.
+Smooth
+
+* fits the bar's speed over the last ~0.1 s (at least 4 detections),
+* models the bar's answer to the mouse as `accel = A·duty + B` (duty = share
+  of time held), starting from `fish_smooth_accel` / `fish_smooth_balance`
+  (1700 / 26% hold) and tracked slowly by a Kalman filter while fishing -
+  only while the tapping varies, since a steady duty can't tell push from
+  pull and the fit would drift towards "the mouse does little",
+* predicts the bar's position *now* from that old frame plus the push of the
+  taps it made since (`fish_smooth_latency`, 0.12 s),
+* steers with a critically damped spring that also matches the fish's speed -
+  `accel = w²·error + 2ζw·(fish speed - bar speed)` (`fish_smooth_stiffness`
+  w = 6, `fish_smooth_damping` ζ = 1) - so the bar settles on the fish
+  instead of weaving around it, and doesn't trail a swimming fish (~50 px
+  behind in a recording without the speed term),
+* plays the duty out frame by frame on its own thread (`TapDriver`,
+  sigma-delta at ~60 Hz), so slow detection doesn't make the taps coarse,
+* taps at the balance point while the bar/fish isn't detected.
+
+Simulated (3-7 frames of lag, 30-60 Hz detection), Steady -> Smooth:
+measured physics 75 -> 17 px rms (fish in the bar 85% -> 100%), short bar
+77 -> 17 px (59% -> 98%); onto a zone 350 px away it settles in <= 1.4 s.
+
+YOLO on the CPU: PyTorch's worker threads spin between jobs, so a reel loop
+running YOLO back to back kept ~7 cores busy for ~0.5 core of work - enough to
+drop Roblox to a few FPS. `perception.py` makes them sleep (`OMP_WAIT_POLICY`,
+`KMP_BLOCKTIME`) and caps them at `yolo_cpu_threads` (2): the same 4-5 ms per
+detection for ~0.7 cores.
 
 ## Legal / ToS note
 

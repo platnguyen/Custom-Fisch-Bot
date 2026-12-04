@@ -15,12 +15,11 @@ from . import constants as C
 try:  # Windows-only dependencies, imported lazily.
     import win32api
     import win32con
-    import win32gui
 
     _WINDLL = ctypes.windll  # type: ignore[attr-defined]
     _HAVE_WIN32 = True
 except Exception:  # pragma: no cover - non-Windows import guard
-    win32api = win32con = win32gui = None  # type: ignore
+    win32api = win32con = None  # type: ignore
     _WINDLL = None
     _HAVE_WIN32 = False
 
@@ -31,46 +30,47 @@ def _user32():
     return _WINDLL.user32
 
 
-def set_dpi_aware() -> None:
-    """Use physical pixels so SetCursorPos agrees with MSS and the stored boxes.
-
-    Without this, 125%/150% display scaling scales every cursor move, which
-    pushes positions down/right (e.g. off the game and onto the hotbar).
-    """
-    if not _HAVE_WIN32:
-        return
-    try:
-        _WINDLL.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            _WINDLL.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-def is_roblox_window_active() -> bool:
-    """True when the focused window looks like Roblox/Fisch (recovered)."""
-    try:
-        hwnd = win32gui.GetForegroundWindow()
-        title = win32gui.GetWindowText(hwnd).lower()
-        return "roblox" in title or "fisch" in title
-    except Exception:
-        return True  # original fails open
-
-
 class InputController:
-    """Mouse + keyboard primitives used by every stage."""
+    """Mouse + keyboard primitives used by every stage.
+
+    Roblox reads input once per rendered frame (~16 ms at 60 FPS). A click
+    whose down and up land in the same frame, or that arrives in the frame the
+    cursor teleported, can be dropped or go to whatever was hovered before.
+    So clicks hover first and hold the button across a frame, and key taps are
+    held the same way. Timings come from the ``input_*_ms`` settings.
+    """
+
+    def __init__(self):
+        self.click_hover = 0.017  # cursor rests on the target before pressing
+        self.click_hold = 0.02  # button held down per click
+        self.click_gap = 0.03  # between clicks of a multi-click
+        self.key_hold = 0.025  # key held down per tap
+        self.left_held = False
+
+    def configure(self, cfg) -> None:
+        """Pick up the click/key timings from the config (milliseconds)."""
+        def ms(key, default):
+            try:
+                return min(0.25, max(0.0, float(cfg.get(key, default)) / 1000.0))
+            except (TypeError, ValueError):
+                return default / 1000.0
+        self.click_hover = ms("input_click_hover_ms", 17)
+        self.click_hold = ms("input_click_hold_ms", 20)
+        self.click_gap = ms("input_click_gap_ms", 30)
+        self.key_hold = ms("input_key_hold_ms", 25)
 
     # -- mouse buttons ----------------------------------------------------
     def left_down(self) -> None:
         _user32().mouse_event(C.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        self.left_held = True
 
     def left_up(self) -> None:
         _user32().mouse_event(C.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        self.left_held = False
 
     def set_cursor(self, x: int, y: int) -> None:
         u = _user32()
@@ -103,15 +103,24 @@ class InputController:
         return False
 
     def click_at(self, x: int, y: int, click_count: int = 1) -> None:
-        """Reconstruction of ``_click_at_position``."""
+        """Move onto (x, y), let Roblox see the hover, then click.
+
+        Reconstruction of ``_click_at_position``; the original pressed and
+        released in the same instant as the move, which Roblox sometimes missed.
+        """
         u = _user32()
-        u.SetCursorPos(int(x), int(y))
-        u.mouse_event(C.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
-        for i in range(click_count):
+        if self.left_held:  # never leave a reel hold stuck down under a click
+            self.left_up()
+        self.set_cursor(x, y)
+        if self.click_hover:
+            time.sleep(self.click_hover)
+        for i in range(max(1, int(click_count))):
             u.mouse_event(C.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            if self.click_hold:
+                time.sleep(self.click_hold)
             u.mouse_event(C.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
             if i < click_count - 1:
-                time.sleep(0.03)
+                time.sleep(self.click_gap)
 
     # -- scroll zoom ------------------------------------------------------
     def scroll_zoom(self, amount: int, direction: str, is_running=lambda: True) -> bool:
@@ -184,6 +193,8 @@ class InputController:
                 win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
             scan_code = win32api.MapVirtualKey(vk_code, 0)
             win32api.keybd_event(vk_code, scan_code, 0, 0)
+            # a tap shorter than a game frame can be missed (e.g. hotbar slots)
+            time.sleep(self.key_hold)
             win32api.keybd_event(vk_code, scan_code, win32con.KEYEVENTF_KEYUP, 0)
             if need_alt:
                 win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
@@ -197,5 +208,5 @@ class InputController:
             return
         scan_code = win32api.MapVirtualKey(vk_code, 0)
         win32api.keybd_event(vk_code, scan_code, 0, 0)
-        time.sleep(0.01)
+        time.sleep(self.key_hold)
         win32api.keybd_event(vk_code, scan_code, win32con.KEYEVENTF_KEYUP, 0)

@@ -1,10 +1,8 @@
 """hydra_bot - a clean-room Python rewrite of the core Hydra fishing-macro.
 
 Reconstructed from the decompiled ``HydraBackend.exe`` (PyInstaller / Python
-3.14). This package implements the *core* bot only: the capture -> detect ->
-cast -> shake -> reel -> totem/potion loop and the localhost HTTP control API.
-The cosmetic Tk GUI (starfield menu, shop/rebirth meta-game, overlays) is
-deliberately omitted.
+3.14). This package implements the core bot (the capture -> detect -> cast ->
+shake -> reel -> totem/potion loop) and its own Tk GUI (``gui.py``).
 """
 from .bot import HydraBot
 from .config import Config

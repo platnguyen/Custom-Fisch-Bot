@@ -105,7 +105,7 @@ def _cast_perfect(bot) -> None:
             bot.input.left_up()
             return
 
-        _perfect_cast_release(bot)
+        _release_idiotproof(bot)
 
         delay8 = s.get("perfect_delay8", 0.0)
         if delay8 > 0 and not bot.sleep(delay8):
@@ -129,14 +129,6 @@ def _cast_perfect(bot) -> None:
             bot.input.left_up()
         except Exception:
             pass
-
-
-def _perfect_cast_release(bot) -> None:
-    style = bot.cfg.get("perfect_cast_release_style", "Idiotproof")
-    # Only Idiotproof is reconstructed here (the configured default). The other
-    # styles (Prediction / GigaSigmaUltraMode / Velocity-Percentage) share this
-    # tracking loop and differ only in the release-threshold formula.
-    _release_idiotproof(bot)
 
 
 def _release_idiotproof(bot) -> None:
