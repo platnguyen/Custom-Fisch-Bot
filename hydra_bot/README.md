@@ -15,8 +15,7 @@ reconstructed from the decompiled `HydraBackend.exe`.
 ### 1. What you need
 
 - **Windows 10 or 11.** The bot sends real mouse/keyboard input and captures
-  the screen through Win32 APIs, so it only runs on Windows (`hydra_bot_mac/`
-  is a separate, experimental macOS port).
+  the screen through Win32 APIs, so it only runs on Windows.
 - **Python 3.13 or 3.14** from [python.org](https://www.python.org/downloads/).
   In the installer, tick **"Add python.exe to PATH"** and keep **tcl/tk**
   (Tkinter) selected, since the GUI needs it.
