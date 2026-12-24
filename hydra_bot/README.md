@@ -1,4 +1,4 @@
-e# hydra_bot — core rewrite
+# hydra_bot — core rewrite
 
 A clean-room Python rewrite of the **core** of the Hydra fishing macro,
 reconstructed from the decompiled `HydraBackend.exe`.
@@ -9,6 +9,104 @@ reconstructed from the decompiled `HydraBackend.exe`.
 > mouse/keyboard input to automate casting, shaking, and reeling. Its only
 > network use is optional Discord webhook notifications; there is no
 > credential/attack code anywhere in it.
+
+## Getting started (new users)
+
+### 1. What you need
+
+- **Windows 10 or 11.** The bot sends real mouse/keyboard input and captures
+  the screen through Win32 APIs, so it only runs on Windows (`hydra_bot_mac/`
+  is a separate, experimental macOS port).
+- **Python 3.13 or 3.14** from [python.org](https://www.python.org/downloads/).
+  In the installer, tick **"Add python.exe to PATH"** and keep **tcl/tk**
+  (Tkinter) selected, since the GUI needs it.
+- **Roblox** with *Fisch* installed.
+- **Git** (optional). You can also download the repo as a ZIP from GitHub
+  (*Code → Download ZIP*).
+
+### 2. Download and install
+
+Open **Command Prompt** or **PowerShell**:
+
+```bat
+git clone https://github.com/platnguyen/Custom-Fisch-Bot.git
+cd Custom-Fisch-Bot\hydra_bot
+python -m pip install -r requirements.txt
+```
+
+The repo root holds several projects. Run everything from inside the
+**`hydra_bot`** folder, the one that contains `run_gui.py`.
+
+`requirements.txt` also installs **Ultralytics**, which pulls in PyTorch (a
+large download, several GB). You only need it for the YOLO track style (the
+Noiseform and Stellarwave rods). To skip it, install just the core packages:
+
+```bat
+python -m pip install numpy opencv-python mss pywin32 dxcam
+```
+
+### 3. Start the GUI
+
+```bat
+python run_gui.py
+```
+
+(`python -m hydra_bot` does the same thing.) To get a double-clickable
+`HydraGUI.exe` instead, run `build_exe.bat` (or `build_exe.bat full` to bundle
+YOLO). The exe is written to `dist\HydraGUI\`.
+
+### 4. First-time setup in the GUI
+
+All settings save automatically to `config.json` in the `hydra_bot` folder.
+
+1. **Set up Roblox.** Run it in fullscreen or maximized. The bot was tuned
+   at **1080p**, so other resolutions may need tuning.
+2. **Redraw the detection areas** (Main tab, *drag-to-select*). The areas
+   in the shipped `config.json` match the author's screen, not yours:
+   - **Fish box**: a tight box around the reel bar at the bottom of the
+     screen during the catch minigame.
+   - **Shake box**: the middle of the screen, where the shake buttons appear.
+   - **Totem box**: only needed if you use the totem feature.
+
+   Press **F1** (*Change Area*) at any time to stop the bot and jump back
+   to these settings.
+3. **Match your hotbar.** On the Main tab, set which hotbar slot holds each
+   item. The defaults are rod `1`, equipment bag `2`, aurora totem `3`,
+   sundial `4`, potion `5`, mystic mirror `7`.
+4. **Choose your rod** on the Fish tab. Some rods have their own settings
+   and track style (see *Rod specials* below).
+5. **Navigation shake only:** turn on Roblox **UI Navigation** (the `\`
+   key by default). Pixel shake mode doesn't need it.
+6. **Check the cursor park point** (Main tab → *Cursor Park*). *Auto* works
+   for most people. Make sure it isn't over your hotbar.
+
+### 5. Run it
+
+Stand at a fishing spot in-game with your rod in the slot you set, then
+press **F3** (or click **Start**). The GUI minimizes and focuses Roblox.
+
+| Hotkey | Action |
+|--------|--------|
+| **F3** | Start / stop |
+| **F1** | Stop and open the detection-area settings |
+| **F4** | Exit |
+
+You can rebind all three on the Main tab. They work while Roblox is focused.
+
+### Troubleshooting
+
+- **`python` is not recognized:** Python isn't on PATH. Reinstall it with
+  "Add python.exe to PATH" ticked, or use `py` instead of `python`.
+- **`No module named tkinter`:** reinstall Python with *tcl/tk* selected.
+- **Nothing happens or the bar isn't tracked:** redraw the fish box so it
+  tightly covers the reel bar, and check the rod's colours on the Fish tab
+  (the eyedropper can pick them off the screen).
+- **Shakes or hotbar presses get skipped:** your FPS is probably low. Raise
+  the values under *Click Timing* on the Main tab (see below).
+- **Fish tab says the YOLO model can't run:** install `ultralytics`
+  (`python -m pip install ultralytics`) or use `build_exe.bat full`.
+- **Screen capture fails:** change the capture mode (MSS / DXcam) on the
+  Main tab.
 
 ## How the original is built
 
